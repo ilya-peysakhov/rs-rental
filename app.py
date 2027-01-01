@@ -37,9 +37,9 @@ if st.session_state.api_calls > 0:
 
 with st.sidebar:
     st.header("Rental Filters")
-    api_key = st.text_input("ScrapingBee API Key", type="password")
+    api_key = st.secrets.get("scraperbee", "")
     if not api_key:
-        st.warning("Enter a ScrapingBee API key to run live scrapes.")
+        st.error("Missing `scraperbee` key in Streamlit Cloud Secrets.")
 
     st.divider()
 
