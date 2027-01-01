@@ -116,7 +116,7 @@ def _parse_days_text(raw_text):
     return None
 
 
-def _extract_days_on_market(soup, text):
+def _extract_days_on_market(soup, text, html=""):
     """Extract days on market from StreetEasy detail page HTML."""
     spec_pattern = re.compile(r"RentalListingSpec_bodyWrapper", re.I)
     spec_elems = soup.find_all(class_=spec_pattern)
@@ -154,6 +154,11 @@ def _extract_days_on_market(soup, text):
     if re.search(r"days?\s+on\s+market\s*:?\s*(?:today|<\s*1\s*day)", text, re.I):
         return 0
 
+    if html:
+        json_match = re.search(r'"(?:daysOnMarket|days_on_market)"\s*:\s*(\d+)', html)
+        if json_match:
+            return int(json_match.group(1))
+
     return None
 
 
@@ -170,14 +175,17 @@ def parse_rental_details(html):
             details["listing_date"] = parsed
 
     available_match = re.search(
-        r"Available\s*(?:on|from)?\s*:?\s*(\d{1,2}/\d{1,2}/\d{4}|[A-Z][a-z]+\s+\d{1,2},\s+\d{4})",
+        r"Available\s*(?:on|from)?\s*:?\s*(now|immediately|\d{1,2}/\d{1,2}/\d{4}|[A-Z][a-z]+\s+\d{1,2},\s+\d{4})",
         text,
         re.I,
     )
     if available_match:
-        details["available_date"] = available_match.group(1).strip()
+        raw_avail = available_match.group(1).strip()
+        details["available_date"] = (
+            f"Available {raw_avail.lower()}" if raw_avail.lower() in {"now", "immediately"} else raw_avail
+        )
 
-    days_on_market = _extract_days_on_market(soup, text)
+    days_on_market = _extract_days_on_market(soup, text, html=html)
     if days_on_market is not None:
         details["days_on_market"] = days_on_market
 
@@ -197,6 +205,7 @@ def scrape_rentals(
     key_hash,
     max_pages=5,
     scrape_details=False,
+    render_js_details=False,
     on_credits=None,
 ):
     """Scrape rental search pages (and optional detail pages) via ScrapingBee."""
@@ -283,23 +292,52 @@ def scrape_rentals(
 
     if scrape_details and listings:
         progress = st.progress(0, text=f"Fetching rental details for {len(listings)} listings...")
+        detail_errors = 0
+        first_error = None
+        dom_found = 0
+        sample_title = None
         for idx, item in enumerate(listings):
             if not item.get("url"):
                 continue
             try:
-                html, credits = _fetch_html_cached(item["url"], key_hash, api_key, render_js=False)
+                html, credits = _fetch_html_cached(
+                    item["url"],
+                    key_hash,
+                    api_key,
+                    render_js=render_js_details,
+                )
                 if on_credits:
                     on_credits(credits)
+                if sample_title is None and html:
+                    title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+                    if title_match:
+                        sample_title = re.sub(r"\s+", " ", title_match.group(1)).strip()[:120]
                 details = parse_rental_details(html)
                 for key, val in details.items():
                     if val is not None and (key != "no_fee" or val):
                         item[key] = val
                 if item.get("listing_date") and item.get("days_on_market") is None:
                     item["days_on_market"] = max(0, (datetime.now() - item["listing_date"]).days)
-            except Exception:
-                pass
+                if item.get("days_on_market") is not None:
+                    dom_found += 1
+            except Exception as exc:
+                detail_errors += 1
+                if first_error is None:
+                    first_error = str(exc)
             progress.progress((idx + 1) / len(listings), text=f"Fetching details: {idx + 1}/{len(listings)}")
             time.sleep(1)
         progress.empty()
+
+        if detail_errors:
+            st.warning(
+                f"Failed to fetch detail pages for {detail_errors}/{len(listings)} listings. "
+                f"First error: {first_error}"
+            )
+        elif dom_found == 0:
+            title_hint = f" Sample page title: `{sample_title}`." if sample_title else ""
+            st.warning(
+                "Fetched detail pages, but found no Days on Market values."
+                f"{title_hint} Try enabling **Render JS for details** if the page loads specs client-side."
+            )
 
     return listings

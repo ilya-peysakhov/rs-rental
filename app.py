@@ -82,6 +82,11 @@ with st.sidebar:
     )
     max_pages = st.number_input("Max Pages", min_value=1, max_value=20, value=3, step=1)
     scrape_details = st.checkbox("Fetch detail pages", value=False)
+    render_js_details = (
+        st.checkbox("Render JS for details (5 credits/listing)", value=False)
+        if scrape_details
+        else False
+    )
 
     search_clicked = st.button("🔍 Search Rentals", type="primary", size="medium", use_container_width=True)
 
@@ -115,6 +120,7 @@ if search_clicked:
                 key_hash=key_hash,
                 max_pages=int(max_pages),
                 scrape_details=scrape_details,
+                render_js_details=render_js_details,
                 on_credits=record_credits,
             )
 
