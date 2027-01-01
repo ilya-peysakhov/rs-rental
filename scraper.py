@@ -103,25 +103,83 @@ def _fetch_html_cached(url, api_key_hash, api_key, render_js=False):
     return response.text, credits
 
 
+def _parse_days_text(raw_text):
+    """Parse a days-on-market snippet like '20 days', '1 day', or 'Today'."""
+    if not raw_text:
+        return None
+    normalized = raw_text.strip()
+    if re.fullmatch(r"today|<\s*1\s*days?|less\s+than\s+(?:a|1)\s*day", normalized, re.I):
+        return 0
+    match = re.fullmatch(r"(\d[\d,]*)\s*days?", normalized, re.I)
+    if match:
+        return int(match.group(1).replace(",", ""))
+    return None
+
+
+def _extract_days_on_market(soup, text):
+    """Extract days on market from StreetEasy detail page HTML."""
+    spec_pattern = re.compile(r"RentalListingSpec_bodyWrapper", re.I)
+    spec_elems = soup.find_all(class_=spec_pattern)
+
+    fallback_val = None
+    for elem in spec_elems:
+        val = _parse_days_text(elem.get_text(" ", strip=True))
+        if val is None:
+            continue
+
+        prev = elem.find_previous_sibling()
+        prev_text = prev.get_text(" ", strip=True) if prev else ""
+        parent = elem.parent
+        parent_text = (
+            parent.get_text(" ", strip=True)
+            if parent and len(parent.find_all(class_=spec_pattern)) == 1
+            else ""
+        )
+        if re.search(r"on\s+market", f"{prev_text} {parent_text}", re.I):
+            return val
+        if fallback_val is None:
+            fallback_val = val
+
+    if fallback_val is not None:
+        return fallback_val
+
+    for pattern in (
+        r"days?\s+on\s+market\s*:?\s*(\d[\d,]*)(?:\s*days?)?",
+        r"(\d[\d,]*)\s*days?\s+on\s+market",
+    ):
+        match = re.search(pattern, text, re.I)
+        if match:
+            return int(match.group(1).replace(",", ""))
+
+    if re.search(r"days?\s+on\s+market\s*:?\s*(?:today|<\s*1\s*day)", text, re.I):
+        return 0
+
+    return None
+
+
 def parse_rental_details(html):
     """Extract rental-specific fields from an individual listing page."""
     soup = BeautifulSoup(html, "html.parser")
     text = soup.get_text(" ", strip=True)
     details = {}
 
-    for pattern in (
-        r"Listed\s*:?\s*(\d{1,2}/\d{1,2}/\d{4})",
+    listed_match = re.search(r"Listed\s*:?\s*(\d{1,2}/\d{1,2}/\d{4})", text, re.I)
+    if listed_match:
+        parsed = _parse_date(listed_match.group(1))
+        if parsed:
+            details["listing_date"] = parsed
+
+    available_match = re.search(
         r"Available\s*(?:on|from)?\s*:?\s*(\d{1,2}/\d{1,2}/\d{4}|[A-Z][a-z]+\s+\d{1,2},\s+\d{4})",
-    ):
-        match = re.search(pattern, text, re.I)
-        if match:
-            if "Available" in pattern:
-                details["available_date"] = match.group(1).strip()
-            else:
-                parsed = _parse_date(match.group(1))
-                if parsed:
-                    details["listing_date"] = parsed
-            break
+        text,
+        re.I,
+    )
+    if available_match:
+        details["available_date"] = available_match.group(1).strip()
+
+    days_on_market = _extract_days_on_market(soup, text)
+    if days_on_market is not None:
+        details["days_on_market"] = days_on_market
 
     sqft_match = re.search(r"(\d[\d,]*)\s*(?:sq\.?\s*ft|sqft|SF)\b", text, re.I)
     if sqft_match:
