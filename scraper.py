@@ -1,6 +1,7 @@
 """ScrapingBee request helpers, rental URL builder, and listing parsers."""
 
-from datetime import datetime, timedelta
+from datetime import datetime
+import json
 import re
 import time
 from bs4 import BeautifulSoup
@@ -135,6 +136,114 @@ def _parse_days_text(raw_text):
     return None
 
 
+def _extract_next_f_payload(html):
+    """Decode concatenated Next.js App Router self.__next_f.push payload strings."""
+    if not html or "self.__next_f.push" not in html:
+        return ""
+    chunks = re.findall(r'self\.__next_f\.push\(\[1,"((?:\\.|[^"\\])*)"\]\)', html)
+    decoded = []
+    for chunk in chunks:
+        try:
+            decoded.append(json.loads(f'"{chunk}"'))
+        except (json.JSONDecodeError, ValueError):
+            continue
+    return "".join(decoded)
+
+
+def _parse_balanced_json(text, start_idx):
+    """Parse a single balanced JSON object starting at text[start_idx]."""
+    if start_idx < 0 or start_idx >= len(text) or text[start_idx] != "{":
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for idx in range(start_idx, len(text)):
+        ch = text[idx]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(text[start_idx : idx + 1])
+                    except (json.JSONDecodeError, ValueError):
+                        return None
+    return None
+
+
+def _parse_move_in_fees(move_in_fees):
+    """Split StreetEasy pricing.moveInFees into numeric fee buckets."""
+    app_fee = None
+    sec_deposit = None
+    other_fees = None
+    if not isinstance(move_in_fees, list):
+        return app_fee, sec_deposit, other_fees
+
+    for fee in move_in_fees:
+        if not isinstance(fee, dict):
+            continue
+        calc = fee.get("calculation") or {}
+        amount = calc.get("feeQuantifier")
+        if not isinstance(amount, (int, float)) or isinstance(amount, bool):
+            continue
+
+        fee_type = str(fee.get("type") or "").upper()
+        fee_group = str(fee.get("group") or "").upper()
+        if fee_type == "APPLICATION_FEE" or fee_group == "APPLICATION":
+            app_fee = (app_fee or 0) + amount
+        elif fee_type == "SECURITY_DEPOSIT" or fee_group == "SECURITY_DEPOSIT":
+            sec_deposit = (sec_deposit or 0) + amount
+        else:
+            other_fees = (other_fees or 0) + amount
+
+    return app_fee, sec_deposit, other_fees
+
+
+def _extract_rsc_detail_listing(rsc_text):
+    """Extract the primary listing JSON object from a detail page RSC payload."""
+    if not rsc_text:
+        return None
+    for match in re.finditer(r'"listing"\s*:\s*\{', rsc_text):
+        obj = _parse_balanced_json(rsc_text, match.end() - 1)
+        if isinstance(obj, dict) and (
+            "daysOnMarket" in obj or "onMarketAt" in obj or "pricing" in obj
+        ):
+            return obj
+    return None
+
+
+def _extract_rsc_search_listings(rsc_text):
+    """Extract search result listing dicts from a search page RSC payload."""
+    if not rsc_text:
+        return []
+    results = []
+    seen_ids = set()
+    for match in re.finditer(r'"availableAt"\s*:', rsc_text):
+        pos = rsc_text.rfind("{", 0, match.start())
+        while pos != -1:
+            obj = _parse_balanced_json(rsc_text, pos)
+            if isinstance(obj, dict) and "availableAt" in obj:
+                if "urlPath" in obj and "price" in obj and "street" in obj:
+                    lid = obj.get("id") or obj.get("urlPath")
+                    if lid not in seen_ids:
+                        seen_ids.add(lid)
+                        results.append(obj)
+                    break
+                # Inner dict didn't have outer listing keys; keep walking outward.
+            pos = rsc_text.rfind("{", 0, pos)
+    return results
+
+
 def _extract_days_on_market(soup, text, html=""):
     """Extract days on market from StreetEasy detail page HTML."""
     spec_pattern = re.compile(r"RentalListingSpec_bodyWrapper", re.I)
@@ -174,10 +283,35 @@ def _extract_days_on_market(soup, text, html=""):
         return 0
 
     if html:
-        json_match = re.search(r'"(?:daysOnMarket|days_on_market)"\s*:\s*(\d+)', html)
+        json_match = re.search(r'\\?"(?:daysOnMarket|days_on_market)\\?"\s*:\s*(\d+)', html)
         if json_match:
             return int(json_match.group(1))
 
+    return None
+
+
+def _extract_listing_date_from_html(soup, text):
+    """Extract the most recent listing date from DOM price history or text."""
+    ph_table = soup.find(attrs={"data-testid": "priceHistoryTable"})
+    if ph_table:
+        for tr in ph_table.find_all("tr"):
+            row_text = tr.get_text(" ", strip=True)
+            if re.search(r"\blisted\b", row_text, re.I):
+                date_match = re.search(r"\b(\d{1,2}/\d{1,2}/\d{4})\b", row_text)
+                if date_match:
+                    parsed = _parse_date(date_match.group(1))
+                    if parsed:
+                        return parsed
+
+    for pattern in (
+        r"Listed\s*:?\s*(\d{1,2}/\d{1,2}/\d{4})",
+        r"(\d{1,2}/\d{1,2}/\d{4})\s+(?:\$[\d,]+\s+)?Listed\b",
+    ):
+        match = re.search(pattern, text, re.I)
+        if match:
+            parsed = _parse_date(match.group(1))
+            if parsed:
+                return parsed
     return None
 
 
@@ -187,11 +321,43 @@ def parse_rental_details(html):
     text = soup.get_text(" ", strip=True)
     details = {}
 
-    listed_match = re.search(r"Listed\s*:?\s*(\d{1,2}/\d{1,2}/\d{4})", text, re.I)
-    if listed_match:
-        parsed = _parse_date(listed_match.group(1))
-        if parsed:
-            details["listing_date"] = parsed
+    rsc_text = _extract_next_f_payload(html)
+    rsc_listing = _extract_rsc_detail_listing(rsc_text)
+    if rsc_listing:
+        dom_val = rsc_listing.get("daysOnMarket")
+        if isinstance(dom_val, int) and not isinstance(dom_val, bool):
+            details["days_on_market"] = dom_val
+
+        on_market_at = rsc_listing.get("onMarketAt")
+        if isinstance(on_market_at, str):
+            parsed = _parse_date(on_market_at)
+            if parsed:
+                details["listing_date"] = parsed
+
+        available_at = rsc_listing.get("availableAt")
+        if isinstance(available_at, str) and available_at.strip():
+            details["available_date"] = available_at.strip()
+
+        prop_details = rsc_listing.get("propertyDetails") or {}
+        living_area = prop_details.get("livingAreaSize")
+        if isinstance(living_area, (int, float)) and not isinstance(living_area, bool):
+            sqft_val = int(living_area)
+            if 150 <= sqft_val <= 10000:
+                details["sqft"] = sqft_val
+
+        pricing = rsc_listing.get("pricing") or {}
+        app_fee, sec_deposit, other_fees = _parse_move_in_fees(pricing.get("moveInFees"))
+        if app_fee is not None:
+            details["application_fee"] = app_fee
+        if sec_deposit is not None:
+            details["security_deposit"] = sec_deposit
+        if other_fees is not None:
+            details["move_in_fees_other"] = other_fees
+
+    if "listing_date" not in details:
+        parsed_date = _extract_listing_date_from_html(soup, text)
+        if parsed_date:
+            details["listing_date"] = parsed_date
 
     available_match = re.search(
         r"Available\s*(?:on|from)?\s*:?\s*(now|immediately|\d{1,2}/\d{1,2}/\d{4}|[A-Z][a-z]+\s+\d{1,2},\s+\d{4})",
@@ -200,22 +366,167 @@ def parse_rental_details(html):
     )
     if available_match:
         raw_avail = available_match.group(1).strip()
-        details["available_date"] = (
-            f"Available {raw_avail.lower()}" if raw_avail.lower() in {"now", "immediately"} else raw_avail
-        )
+        if raw_avail.lower() in {"now", "immediately"}:
+            details["available_date"] = f"Available {raw_avail.lower()}"
+        elif "available_date" not in details:
+            details["available_date"] = raw_avail
 
-    days_on_market = _extract_days_on_market(soup, text, html=html)
-    if days_on_market is not None:
-        details["days_on_market"] = days_on_market
+    if "days_on_market" not in details:
+        days_on_market = _extract_days_on_market(soup, text, html=html)
+        if days_on_market is not None:
+            details["days_on_market"] = days_on_market
 
-    sqft_match = re.search(r"(\d[\d,]*)\s*(?:sq\.?\s*ft|sqft|SF)\b", text, re.I)
-    if sqft_match:
-        sqft_val = _extract_int(sqft_match.group(1))
-        if sqft_val and 150 <= sqft_val <= 10000:
-            details["sqft"] = sqft_val
+    if "sqft" not in details:
+        sqft_match = re.search(r"(\d[\d,]*)\s*(?:sq\.?\s*ft|sqft|SF)\b", text, re.I)
+        if sqft_match:
+            sqft_val = _extract_int(sqft_match.group(1))
+            if sqft_val and 150 <= sqft_val <= 10000:
+                details["sqft"] = sqft_val
 
     details["no_fee"] = bool(re.search(r"\bno[\s-]?fee\b", text, re.I))
     return details
+
+
+def _normalize_search_url(raw_url):
+    """Normalize a listing URL path to a full StreetEasy URL without query params."""
+    if not raw_url:
+        return None
+    full = f"https://streeteasy.com{raw_url}" if raw_url.startswith("/") else raw_url
+    return full.split("?", 1)[0]
+
+
+def _extract_dom_no_fee_urls(soup):
+    """Collect normalized listing URLs whose search card text mentions 'no fee'."""
+    no_fee_urls = set()
+    cards = (
+        soup.find_all(attrs={"data-testid": "listing-card"})
+        or soup.find_all("div", class_=re.compile(r"listingCard", re.I))
+        or soup.find_all("article", class_=re.compile(r"listing|card", re.I))
+    )
+    for card in cards:
+        if not re.search(r"\bno[\s-]?fee\b", card.get_text(" ", strip=True), re.I):
+            continue
+        link = (
+            card.find("a", href=re.compile(r"/(rental|building)/"))
+            or card.find("a", href=True)
+        )
+        norm = _normalize_search_url(link.get("href") if link else None)
+        if norm:
+            no_fee_urls.add(norm)
+    return no_fee_urls
+
+
+def parse_rental_search_page(html):
+    """Parse rental listing cards from a StreetEasy search results page."""
+    soup = BeautifulSoup(html, "html.parser")
+    no_fee_urls = _extract_dom_no_fee_urls(soup)
+    rows = []
+
+    rsc_text = _extract_next_f_payload(html)
+    rsc_listings = _extract_rsc_search_listings(rsc_text)
+    if rsc_listings:
+        for obj in rsc_listings:
+            raw_url = obj.get("urlPath")
+            full_url = (
+                f"https://streeteasy.com{raw_url}"
+                if isinstance(raw_url, str) and raw_url.startswith("/")
+                else raw_url
+            )
+            norm_url = _normalize_search_url(full_url)
+
+            street = (obj.get("street") or "").strip()
+            unit = (obj.get("displayUnit") or obj.get("unit") or "").strip()
+            address = f"{street} {unit}".strip() or None
+
+            full_baths = obj.get("fullBathroomCount")
+            half_baths = obj.get("halfBathroomCount")
+            baths = None
+            if full_baths is not None or half_baths is not None:
+                baths = float(full_baths or 0) + 0.5 * float(half_baths or 0)
+
+            beds_raw = obj.get("bedroomCount")
+            beds = float(beds_raw) if isinstance(beds_raw, (int, float)) and not isinstance(beds_raw, bool) else None
+
+            living_area = obj.get("livingAreaSize")
+            sqft = int(living_area) if isinstance(living_area, (int, float)) and living_area > 0 else None
+
+            price_raw = obj.get("price")
+            rent = int(price_raw) if isinstance(price_raw, (int, float)) and not isinstance(price_raw, bool) else None
+
+            avail_raw = obj.get("availableAt")
+            available_date = avail_raw.strip() if isinstance(avail_raw, str) and avail_raw.strip() else None
+
+            rows.append(
+                {
+                    "address": address,
+                    "neighborhood": obj.get("areaName") or None,
+                    "rent": rent,
+                    "beds": beds,
+                    "baths": baths,
+                    "sqft": sqft,
+                    "no_fee": bool(norm_url and norm_url in no_fee_urls),
+                    "available_date": available_date,
+                    "listing_date": None,
+                    "days_on_market": None,
+                    "application_fee": None,
+                    "security_deposit": None,
+                    "move_in_fees_other": None,
+                    "url": full_url,
+                }
+            )
+        return rows
+
+    cards = (
+        soup.find_all(attrs={"data-testid": "listing-card"})
+        or soup.find_all("div", class_=re.compile(r"listingCard", re.I))
+        or soup.find_all("article", class_=re.compile(r"listing|card", re.I))
+    )
+    for card in cards:
+        link = (
+            card.find("a", href=re.compile(r"/(rental|building)/"))
+            or card.find("a", href=True)
+        )
+        href = link.get("href") if link else None
+        full_url = f"https://streeteasy.com{href}" if href and href.startswith("/") else href
+
+        card_text = card.get_text("|", strip=True)
+        address_elem = card.find(["a", "h3", "h4", "h5", "address"], class_=re.compile(r"address|title", re.I))
+        neighborhood_elem = card.find("p", class_=re.compile(r"title|neighborhood", re.I))
+        price_elem = card.find(["span", "div"], class_=re.compile(r"price", re.I))
+
+        beds_match = re.search(r"(studio|\d+(?:\.\d+)?)\s*(?:bed|br)\b", card_text, re.I)
+        baths_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:bath|ba)\b", card_text, re.I)
+        sqft_match = re.search(r"(\d[\d,]*)\s*(?:sq\.?\s*ft|sqft|SF)\b", card_text, re.I)
+
+        beds_val = 0.0 if (beds_match and beds_match.group(1).lower() == "studio") else (
+            float(beds_match.group(1)) if beds_match else None
+        )
+        baths_val = float(baths_match.group(1)) if baths_match else None
+
+        neighborhood = None
+        if neighborhood_elem:
+            n_match = re.search(r"\bin\s+(.+)$", neighborhood_elem.get_text(" ", strip=True), re.I)
+            neighborhood = n_match.group(1).strip() if n_match else neighborhood_elem.get_text(" ", strip=True)
+
+        rows.append(
+            {
+                "address": address_elem.get_text(strip=True) if address_elem else None,
+                "neighborhood": neighborhood,
+                "rent": _extract_int(price_elem.get_text(" ", strip=True)) if price_elem else _extract_int(card_text),
+                "beds": beds_val,
+                "baths": baths_val,
+                "sqft": _extract_int(sqft_match.group(1)) if sqft_match else None,
+                "no_fee": bool(re.search(r"\bno[\s-]?fee\b", card_text, re.I)),
+                "available_date": None,
+                "listing_date": None,
+                "days_on_market": None,
+                "application_fee": None,
+                "security_deposit": None,
+                "move_in_fees_other": None,
+                "url": full_url,
+            }
+        )
+    return rows
 
 
 def scrape_rentals(
@@ -247,62 +558,19 @@ def scrape_rentals(
             st.error(f"Error fetching page {page_num}: {_sanitize_error(exc)}")
             break
 
-        soup = BeautifulSoup(html, "html.parser")
-        cards = (
-            soup.find_all("div", class_=re.compile(r"listingCard", re.I))
-            or soup.find_all("article", class_=re.compile(r"listing|card", re.I))
-        )
-        if not cards:
+        page_rows = parse_rental_search_page(html)
+        if not page_rows:
             break
 
         page_count = 0
-        for card in cards:
-            link = (
-                card.find("a", href=re.compile(r"/(rental|building)/"))
-                or card.find("a", href=True)
-            )
-            href = link.get("href") if link else None
-            full_url = (
-                f"https://streeteasy.com{href}" if href and href.startswith("/") else href
-            )
-            if full_url and full_url in seen_urls:
+        for row in page_rows:
+            full_url = row.get("url")
+            norm_url = _normalize_search_url(full_url)
+            if norm_url and norm_url in seen_urls:
                 continue
-
-            card_text = card.get_text("|", strip=True)
-            address_elem = card.find(["a", "h3", "h4", "h5", "address"], class_=re.compile(r"address|title", re.I))
-            neighborhood_elem = card.find("p", class_=re.compile(r"title|neighborhood", re.I))
-            price_elem = card.find(["span", "div"], class_=re.compile(r"price", re.I))
-
-            beds_match = re.search(r"(studio|\d+(?:\.\d+)?)\s*(?:bed|br)\b", card_text, re.I)
-            baths_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:bath|ba)\b", card_text, re.I)
-            sqft_match = re.search(r"(\d[\d,]*)\s*(?:sq\.?\s*ft|sqft|SF)\b", card_text, re.I)
-
-            beds_val = 0.0 if (beds_match and beds_match.group(1).lower() == "studio") else (
-                float(beds_match.group(1)) if beds_match else None
-            )
-            baths_val = float(baths_match.group(1)) if baths_match else None
-
-            neighborhood = None
-            if neighborhood_elem:
-                n_match = re.search(r"\bin\s+(.+)$", neighborhood_elem.get_text(" ", strip=True), re.I)
-                neighborhood = n_match.group(1).strip() if n_match else neighborhood_elem.get_text(" ", strip=True)
-
-            row = {
-                "address": address_elem.get_text(strip=True) if address_elem else None,
-                "neighborhood": neighborhood,
-                "rent": _extract_int(price_elem.get_text(" ", strip=True)) if price_elem else _extract_int(card_text),
-                "beds": beds_val,
-                "baths": baths_val,
-                "sqft": _extract_int(sqft_match.group(1)) if sqft_match else None,
-                "no_fee": bool(re.search(r"\bno[\s-]?fee\b", card_text, re.I)),
-                "available_date": None,
-                "listing_date": None,
-                "days_on_market": None,
-                "url": full_url,
-            }
-            if row["url"] or row["address"]:
-                if full_url:
-                    seen_urls.add(full_url)
+            if row.get("url") or row.get("address"):
+                if norm_url:
+                    seen_urls.add(norm_url)
                 listings.append(row)
                 page_count += 1
 
@@ -335,7 +603,11 @@ def scrape_rentals(
                 for key, val in details.items():
                     if val is not None and (key != "no_fee" or val):
                         item[key] = val
-                if item.get("listing_date") and item.get("days_on_market") is None:
+                if item.get("days_on_market") == 0 and item.get("listing_date") is None:
+                    item["listing_date"] = datetime.now().replace(
+                        hour=0, minute=0, second=0, microsecond=0
+                    )
+                elif item.get("listing_date") and item.get("days_on_market") is None:
                     item["days_on_market"] = max(0, (datetime.now() - item["listing_date"]).days)
                 if item.get("days_on_market") is not None:
                     dom_found += 1
@@ -356,7 +628,7 @@ def scrape_rentals(
             title_hint = f" Sample page title: `{sample_title}`." if sample_title else ""
             st.warning(
                 "Fetched detail pages, but found no Days on Market values."
-                f"{title_hint} Try enabling **Render JS for details** if the page loads specs client-side."
+                f"{title_hint} Try enabling **Advanced → Render JS for details** if StreetEasy served a bot-check or client-rendered page."
             )
 
     return listings

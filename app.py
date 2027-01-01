@@ -82,11 +82,14 @@ with st.sidebar:
     )
     max_pages = st.number_input("Max Pages", min_value=1, max_value=20, value=3, step=1)
     scrape_details = st.checkbox("Fetch detail pages", value=False)
-    render_js_details = (
-        st.checkbox("Render JS for details (5 credits/listing)", value=False)
-        if scrape_details
-        else False
-    )
+    render_js_details = False
+    if scrape_details:
+        with st.expander("Advanced"):
+            render_js_details = st.checkbox(
+                "Render JS for details (5 credits/listing)",
+                value=False,
+                help="Fallback only if StreetEasy serves a bot-check or client-rendered page without JS.",
+            )
 
     search_clicked = st.button("🔍 Search Rentals", type="primary", size="medium", use_container_width=True)
 
@@ -182,6 +185,9 @@ if not df.empty:
                 "available_date": "Available",
                 "listing_date": st.column_config.DateColumn("Listed"),
                 "days_on_market": st.column_config.NumberColumn("DOM", format="%d d"),
+                "application_fee": st.column_config.NumberColumn("App Fee", format="$%d"),
+                "security_deposit": st.column_config.NumberColumn("Security Deposit", format="$%d"),
+                "move_in_fees_other": st.column_config.NumberColumn("Other Move-in Fees", format="$%d"),
                 "active_amenities": "Query Amenities",
             },
         )
