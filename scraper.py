@@ -59,22 +59,41 @@ def build_rental_search_url(
     return f"{url}?sort_by={sort_by}"
 
 
-def scrape_with_scrapingbee(url, api_key, render_js=False):
+def _sanitize_error(exc):
+    """Strip ScrapingBee API keys from exception text before displaying in UI."""
+    if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
+        return f"HTTP {exc.response.status_code} ({exc.response.reason or 'error'})"
+    return re.sub(r"(api_key=)[^&\s]+", r"\1[REDACTED]", str(exc))
+
+
+def scrape_with_scrapingbee(url, api_key, render_js=False, max_retries=2):
     """Fetch a page through ScrapingBee and return (response, credits_used)."""
     credits = 5 if render_js else 1
-    response = requests.get(
-        "https://app.scrapingbee.com/api/v1/",
-        params={
-            "api_key": api_key,
-            "url": url,
-            "render_js": "true" if render_js else "false",
-            "premium_proxy": "false",
-            "country_code": "us",
-        },
-        timeout=90,
-    )
-    response.raise_for_status()
-    return response, credits
+    for attempt in range(max_retries + 1):
+        try:
+            response = requests.get(
+                "https://app.scrapingbee.com/api/v1/",
+                params={
+                    "api_key": api_key,
+                    "url": url,
+                    "render_js": "true" if render_js else "false",
+                    "premium_proxy": "false",
+                    "country_code": "us",
+                },
+                timeout=90,
+            )
+            if response.status_code in {429, 500, 502, 503, 504} and attempt < max_retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            response.raise_for_status()
+            return response, credits
+        except requests.exceptions.HTTPError:
+            raise
+        except requests.exceptions.RequestException:
+            if attempt < max_retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
 
 
 def _extract_int(text):
@@ -225,7 +244,7 @@ def scrape_rentals(
             st.error(f"ScrapingBee HTTP error ({status}) on page {page_num}.")
             break
         except Exception as exc:
-            st.error(f"Error fetching page {page_num}: {exc}")
+            st.error(f"Error fetching page {page_num}: {_sanitize_error(exc)}")
             break
 
         soup = BeautifulSoup(html, "html.parser")
@@ -323,7 +342,7 @@ def scrape_rentals(
             except Exception as exc:
                 detail_errors += 1
                 if first_error is None:
-                    first_error = str(exc)
+                    first_error = f"{_sanitize_error(exc)} on {item['url']}"
             progress.progress((idx + 1) / len(listings), text=f"Fetching details: {idx + 1}/{len(listings)}")
             time.sleep(1)
         progress.empty()
